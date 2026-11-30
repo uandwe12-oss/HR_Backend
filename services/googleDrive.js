@@ -37,6 +37,9 @@ const TIMESHEET_FOLDER_ID = '1p4yAZEn-lNy9yRpY2HVPRbKV3odr0TQb'; // For Timeshee
 const ASSET_RELEASE_FOLDER_ID = '1W3esDZCc5JVlSNpFH6g3oE8Tati5CUGI'; // For Asset Release Images
 const TRAINING_FOLDER_ID = '1x6FPrH9A0cgMdQawYN9l40DM3jK-hyWQ'; // For Training Materials
 const DOCUMENT_FOLDER_ID = '1jvWAwU35fF8blIWE2RTuXsTmjpcwCefy'; // For Document Management Module (SPO/PPO, Files & Sub-files)
+const ASSET_WARRANTY_FOLDER_ID = '1BIYjxM9sTlAYMY0doQEsOzJbDB6arr46'; // For Company Asset Warranty Cards
+const NDA_FOLDER_ID = '19UZyEhnm89Qy67ErOyqQcxX4HWAdR5rC'; // For Signed NDA Documents
+const NDA_SIGNATURE_FOLDER_ID = '12HGJIOMCMuoqbKfXm5u35ZQuEtySKZTc'; // For NDA Signatures
 
 const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
@@ -346,16 +349,34 @@ async function uploadCandidateImage(fileBuffer, originalName, mimeType, userId) 
 /**
  * Delete a file from Google Drive
  */
-async function deleteFileFromDrive(fileId) {
+async function deleteFileFromDrive(fileIdOrObj) {
   try {
+    if (!fileIdOrObj) return { success: false, error: "No fileId provided" };
+
+    let fileId = typeof fileIdOrObj === 'object' ? (fileIdOrObj.fileId || fileIdOrObj.id) : fileIdOrObj;
+    if (typeof fileId === 'string' && (fileId.includes('drive.google.com') || fileId.includes('/d/'))) {
+      const match = fileId.match(/\/d\/([a-zA-Z0-9_-]+)/) || fileId.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+      if (match && match[1]) {
+        fileId = match[1];
+      }
+    }
+
+    if (!fileId || typeof fileId !== 'string') {
+      return { success: false, error: "Invalid fileId format" };
+    }
+
     const drive = await getDriveService();
     await drive.files.delete({
-      fileId: fileId,
+      fileId: fileId.trim(),
       supportsAllDrives: true
     });
-    console.log(`✅ Deleted file: ${fileId}`);
+    console.log(`✅ Deleted file from Google Drive: ${fileId}`);
     return { success: true };
   } catch (error) {
+    if (error.code === 404 || error.status === 404) {
+      console.log(`ℹ️ File already removed or not found on Drive: ${fileIdOrObj}`);
+      return { success: true, message: "File already deleted" };
+    }
     console.error('❌ Delete file error:', error.message);
     return { success: false, error: error.message };
   }
@@ -508,6 +529,14 @@ async function uploadPreviousPayslip3(fileBuffer, originalName, mimeType, userId
   return uploadDocumentToFolder(fileBuffer, originalName, mimeType, userId, 'previous_payslip_3', PREVIOUS_PAYSLIPS_FOLDER_ID);
 }
 
+async function uploadNdaDocument(fileBuffer, originalName, mimeType, userId) {
+  return uploadDocumentToFolder(fileBuffer, originalName, mimeType, userId, 'nda_document', NDA_FOLDER_ID);
+}
+
+async function uploadNdaSignature(fileBuffer, originalName, mimeType, userId) {
+  return uploadDocumentToFolder(fileBuffer, originalName, mimeType, userId, 'nda_signature', NDA_SIGNATURE_FOLDER_ID);
+}
+
 async function uploadNewsImage(fileBuffer, originalName, mimeType, userId = 'news') {
   return uploadDocumentToFolder(fileBuffer, originalName, mimeType, userId, 'news_banner', TIMESHEET_FOLDER_ID);
 }
@@ -518,6 +547,10 @@ async function uploadNewsAttachment(fileBuffer, originalName, mimeType, userId =
 
 async function uploadAssetReleaseImage(fileBuffer, originalName, mimeType, userId) {
   return uploadDocumentToFolder(fileBuffer, originalName, mimeType, userId, 'asset_release', ASSET_RELEASE_FOLDER_ID);
+}
+
+async function uploadAssetWarrantyDocument(fileBuffer, originalName, mimeType, assetId = 'company_asset') {
+  return uploadDocumentToFolder(fileBuffer, originalName, mimeType, assetId, 'warranty_card', ASSET_WARRANTY_FOLDER_ID);
 }
 
 async function uploadBufferToDrive(fileBuffer, fileName) {
@@ -620,19 +653,35 @@ async function uploadToDrive(filePath, fileName) {
   }
 }
 
-async function listFiles() {
+async function listFiles(customQuery = null) {
   try {
     const drive = await getDriveService();
+    let q = `'${DRIVE_FOLDER_ID}' in parents and trashed=false`;
+    if (customQuery) {
+      q += ` and (${customQuery})`;
+    }
 
-    const response = await drive.files.list({
-      q: `'${DRIVE_FOLDER_ID}' in parents and trashed=false`,
-      fields: 'files(id,name,webViewLink,createdTime)',
-      orderBy: 'createdTime desc',
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true
-    });
+    let allFiles = [];
+    let pageToken = null;
 
-    return response.data.files || [];
+    do {
+      const response = await drive.files.list({
+        q: q,
+        fields: 'nextPageToken, files(id,name,webViewLink,createdTime)',
+        orderBy: 'createdTime desc',
+        pageSize: 1000,
+        pageToken: pageToken || undefined,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true
+      });
+
+      if (response.data.files && response.data.files.length > 0) {
+        allFiles.push(...response.data.files);
+      }
+      pageToken = response.data.nextPageToken;
+    } while (pageToken);
+
+    return allFiles;
   } catch (error) {
     console.error('❌ List Files Error:', error.message);
     return [];
@@ -720,25 +769,6 @@ async function firstTimeAuth() {
 }
 
 // Export all functions
-// Function to delete a file from Google Drive by its file ID
-async function deleteFileFromDrive(fileId) {
-  try {
-    const auth = await authorize();
-    if (!auth) throw new Error('Authorization failed');
-    const drive = google.drive({ version: 'v3', auth });
-
-    await drive.files.delete({
-      fileId: fileId
-    });
-
-    console.log(`✅ File ${fileId} deleted from Google Drive`);
-    return { success: true, message: "File deleted successfully" };
-  } catch (error) {
-    console.error('❌ Error deleting file from drive:', error.message);
-    return { success: false, error: error.message };
-  }
-}
-
 module.exports = {
   // Existing exports
   uploadToDrive,
@@ -786,8 +816,11 @@ module.exports = {
   uploadNewsImage,
   uploadNewsAttachment,
   uploadAssetReleaseImage,
+  uploadAssetWarrantyDocument,
+  ASSET_WARRANTY_FOLDER_ID,
   uploadHigherSchoolCertificate,
   uploadTrainingMaterial,
   uploadBufferToDrive,
-  deleteFileFromDrive
+  uploadNdaDocument,
+  uploadNdaSignature
 };
