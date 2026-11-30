@@ -3,6 +3,7 @@ const router = express.Router();
 const multer = require('multer');
 const getDriver = require("../lib/neo4j");
 const googleDrive = require("../services/googleDrive");
+const { requireAdmin } = require("../middleware/auth");
 
 const extractDriveFileId = (link) => {
   if (!link) return null;
@@ -309,7 +310,16 @@ const RETURN_FIELDS = `
   .pfNomineeRelationship,
   .previousPayslip1Link,
   .previousPayslip2Link,
-  .previousPayslip3Link
+  .previousPayslip3Link,
+  .ndaDocumentLink,
+  .ndaSignatureLink,
+  .ndaCompanyType,
+  .ndaSecondParty,
+  .ndaAddress,
+  .ndaSignedBy,
+  .ndaPosition,
+  .ndaDate,
+  .ndaEffectiveDate
 `;
 
 function normalizePersonalDetails(details) {
@@ -530,7 +540,9 @@ router.post("/draft", (req, res, next) => {
       { name: 'ssnDocument', maxCount: 1 },
       { name: 'previousPayslip1', maxCount: 1 },
       { name: 'previousPayslip2', maxCount: 1 },
-      { name: 'previousPayslip3', maxCount: 1 }
+      { name: 'previousPayslip3', maxCount: 1 },
+      { name: 'ndaDocument', maxCount: 1 },
+      { name: 'ndaSignature', maxCount: 1 }
     ]);
     return uploadMiddleware(req, res, (err) => {
       if (err) {
@@ -647,6 +659,26 @@ router.post("/draft", (req, res, next) => {
         const up = await googleDrive.uploadPreviousPayslip3(files.previousPayslip3[0].buffer, files.previousPayslip3[0].originalname, files.previousPayslip3[0].mimetype, userId);
         if (up.success) draftData.formData.previousPayslip3Link = up.viewLink;
       }
+      if (files.ndaDocument?.[0]) {
+        const up = await googleDrive.uploadNdaDocument(files.ndaDocument[0].buffer, files.ndaDocument[0].originalname, files.ndaDocument[0].mimetype, userId);
+        if (up.success) draftData.formData.ndaDocumentLink = up.viewLink;
+      }
+      if (files.ndaSignature?.[0]) {
+        const sigFile = files.ndaSignature[0];
+        if (draftData.formData.ndaSignatureLink && draftData.formData.ndaSignatureLink.includes("drive.google.com")) {
+          try {
+            const prevSigId = extractDriveFileId(draftData.formData.ndaSignatureLink);
+            if (prevSigId) await googleDrive.deleteFileFromDrive(prevSigId);
+          } catch (delErr) {
+            console.warn("Could not delete previous draft signature from Drive:", delErr.message);
+          }
+        }
+        const up = await googleDrive.uploadNdaSignature(sigFile.buffer, sigFile.originalname, sigFile.mimetype, userId);
+        if (up.success) {
+          draftData.formData.ndaSignatureLink = up.viewLink;
+        }
+        draftData.formData.ndaSignatureDataUrl = `data:${sigFile.mimetype};base64,${sigFile.buffer.toString("base64")}`;
+      }
     } catch (uploadErr) {
       console.warn("⚠️ Warning: Failed to upload some draft files to Drive:", uploadErr);
     }
@@ -732,7 +764,9 @@ router.post("/", (req, res, next) => {
     { name: 'ssnDocument', maxCount: 1 },
     { name: 'previousPayslip1', maxCount: 1 },
     { name: 'previousPayslip2', maxCount: 1 },
-    { name: 'previousPayslip3', maxCount: 1 }
+    { name: 'previousPayslip3', maxCount: 1 },
+    { name: 'ndaDocument', maxCount: 1 },
+    { name: 'ndaSignature', maxCount: 1 }
   ]);
 
   uploadMiddleware(req, res, (err) => {
@@ -793,7 +827,14 @@ router.post("/", (req, res, next) => {
     previousUan,
     firstTimeEmployment,
     pfNomineeName,
-    pfNomineeRelationship
+    pfNomineeRelationship,
+    ndaCompanyType,
+    ndaSecondParty,
+    ndaAddress,
+    ndaSignedBy,
+    ndaPosition,
+    ndaDate,
+    ndaEffectiveDate
   } = req.body;
 
   const files = req.files || {};
@@ -815,6 +856,8 @@ router.post("/", (req, res, next) => {
   const previousPayslip1File = files?.previousPayslip1?.[0];
   const previousPayslip2File = files?.previousPayslip2?.[0];
   const previousPayslip3File = files?.previousPayslip3?.[0];
+  const ndaDocumentFile = files?.ndaDocument?.[0];
+  const ndaSignatureFile = files?.ndaSignature?.[0];
 
   try {
 
@@ -1120,6 +1163,36 @@ router.post("/", (req, res, next) => {
       }
     }
 
+    let ndaDocumentLink = req.body.ndaDocumentLink || null;
+    if (ndaDocumentFile) {
+      const uploadResult = await googleDrive.uploadNdaDocument(
+        ndaDocumentFile.buffer, ndaDocumentFile.originalname, ndaDocumentFile.mimetype, userId
+      );
+      if (uploadResult.success) {
+        ndaDocumentLink = uploadResult.viewLink;
+      }
+    }
+
+    let ndaSignatureLink = req.body.ndaSignatureLink && req.body.ndaSignatureLink.includes("drive.google.com")
+      ? req.body.ndaSignatureLink
+      : null;
+    if (ndaSignatureFile) {
+      if (ndaSignatureLink) {
+        try {
+          const oldSigId = extractDriveFileId(ndaSignatureLink);
+          if (oldSigId) await googleDrive.deleteFileFromDrive(oldSigId);
+        } catch (cleanupErr) {
+          console.warn("Could not clean up old draft signature file:", cleanupErr.message);
+        }
+      }
+      const uploadResult = await googleDrive.uploadNdaSignature(
+        ndaSignatureFile.buffer, ndaSignatureFile.originalname, ndaSignatureFile.mimetype, userId
+      );
+      if (uploadResult.success) {
+        ndaSignatureLink = uploadResult.viewLink;
+      }
+    }
+
     // Generate full name
     const fullName = [firstName, middleName, lastName]
       .filter(n => n && n.trim())
@@ -1219,6 +1292,15 @@ router.post("/", (req, res, next) => {
         previousPayslip1Link: $previousPayslip1Link,
         previousPayslip2Link: $previousPayslip2Link,
         previousPayslip3Link: $previousPayslip3Link,
+        ndaDocumentLink: $ndaDocumentLink,
+        ndaSignatureLink: $ndaSignatureLink,
+        ndaCompanyType: $ndaCompanyType,
+        ndaSecondParty: $ndaSecondParty,
+        ndaAddress: $ndaAddress,
+        ndaSignedBy: $ndaSignedBy,
+        ndaPosition: $ndaPosition,
+        ndaDate: $ndaDate,
+        ndaEffectiveDate: $ndaEffectiveDate,
         createdAt: $createdAt,
         updatedAt: $updatedAt,
         profileStatus: 'PENDING',
@@ -1287,6 +1369,15 @@ router.post("/", (req, res, next) => {
         previousPayslip1Link: previousPayslip1Link || null,
         previousPayslip2Link: previousPayslip2Link || null,
         previousPayslip3Link: previousPayslip3Link || null,
+        ndaDocumentLink: ndaDocumentLink || null,
+        ndaSignatureLink: ndaSignatureLink || null,
+        ndaCompanyType: ndaCompanyType || "",
+        ndaSecondParty: ndaSecondParty || "",
+        ndaAddress: ndaAddress || "",
+        ndaSignedBy: ndaSignedBy || "",
+        ndaPosition: ndaPosition || "",
+        ndaDate: ndaDate || "",
+        ndaEffectiveDate: ndaEffectiveDate || "",
         createdAt: currentTime,
         updatedAt: currentTime,
         submittedAt: currentTime
@@ -1368,7 +1459,9 @@ router.put("/resubmit/:userId", (req, res, next) => {
     { name: 'ssnDocument', maxCount: 1 },
     { name: 'previousPayslip1', maxCount: 1 },
     { name: 'previousPayslip2', maxCount: 1 },
-    { name: 'previousPayslip3', maxCount: 1 }
+    { name: 'previousPayslip3', maxCount: 1 },
+    { name: 'ndaDocument', maxCount: 1 },
+    { name: 'ndaSignature', maxCount: 1 }
   ]);
 
   uploadMiddleware(req, res, (err) => {
@@ -1391,7 +1484,8 @@ router.put("/resubmit/:userId", (req, res, next) => {
     city, state, jobTitle, employmentStartDate, employmentLocation,
     visaType, visaEndDate, supervisor, hr, skills,
     bankName, bankAccountNumber, ifscCode, bankBranch,
-    pfNumber, previousUan, firstTimeEmployment, pfNomineeName, pfNomineeRelationship
+    pfNumber, previousUan, firstTimeEmployment, pfNomineeName, pfNomineeRelationship,
+    ndaCompanyType, ndaSecondParty, ndaAddress, ndaSignedBy, ndaPosition, ndaDate, ndaEffectiveDate
   } = req.body;
 
   const files = req.files || {};
@@ -1413,6 +1507,8 @@ router.put("/resubmit/:userId", (req, res, next) => {
   const previousPayslip1File = files?.previousPayslip1?.[0];
   const previousPayslip2File = files?.previousPayslip2?.[0];
   const previousPayslip3File = files?.previousPayslip3?.[0];
+  const ndaDocumentFile = files?.ndaDocument?.[0];
+  const ndaSignatureFile = files?.ndaSignature?.[0];
 
   try {
     if (!userId || !nationality) {
@@ -1451,6 +1547,8 @@ router.put("/resubmit/:userId", (req, res, next) => {
     let oldPreviousPayslip1Link = pProps.previousPayslip1Link || null;
     let oldPreviousPayslip2Link = pProps.previousPayslip2Link || null;
     let oldPreviousPayslip3Link = pProps.previousPayslip3Link || null;
+    let oldNdaDocumentLink = pProps.ndaDocumentLink || null;
+    let oldNdaSignatureLink = pProps.ndaSignatureLink || null;
 
     // Preserve Admin-allocated fields that the employee form doesn't send
     const adminJobTitle = pProps.jobTitle || "";
@@ -1791,6 +1889,38 @@ router.put("/resubmit/:userId", (req, res, next) => {
       if (uploadResult.success) { previousPayslip3Link = uploadResult.viewLink; }
     }
 
+    let ndaDocumentLink = oldNdaDocumentLink;
+    if (ndaDocumentFile) {
+      if (oldNdaDocumentLink) {
+        const oldFileId = extractDriveFileId(oldNdaDocumentLink);
+        await googleDrive.deleteFileFromDrive(oldFileId);
+      }
+      const uploadResult = await googleDrive.uploadNdaDocument(
+        ndaDocumentFile.buffer, ndaDocumentFile.originalname, ndaDocumentFile.mimetype, userId
+      );
+      if (uploadResult.success) { ndaDocumentLink = uploadResult.viewLink; }
+    }
+
+    let ndaSignatureLink = oldNdaSignatureLink && oldNdaSignatureLink.includes("drive.google.com")
+      ? oldNdaSignatureLink
+      : null;
+    if (ndaSignatureFile) {
+      if (ndaSignatureLink) {
+        try {
+          const oldFileId = extractDriveFileId(ndaSignatureLink);
+          if (oldFileId) await googleDrive.deleteFileFromDrive(oldFileId);
+        } catch (cleanupErr) {
+          console.warn("Could not clean up old signature file:", cleanupErr.message);
+        }
+      }
+      const uploadResult = await googleDrive.uploadNdaSignature(
+        ndaSignatureFile.buffer, ndaSignatureFile.originalname, ndaSignatureFile.mimetype, userId
+      );
+      if (uploadResult.success) {
+        ndaSignatureLink = uploadResult.viewLink;
+      }
+    }
+
     // Delete existing PersonalDetails node
     await session.run(
       `MATCH (p:PersonalDetails {userId: $userId}) DETACH DELETE p`,
@@ -1892,6 +2022,15 @@ router.put("/resubmit/:userId", (req, res, next) => {
         previousPayslip1Link: $previousPayslip1Link,
         previousPayslip2Link: $previousPayslip2Link,
         previousPayslip3Link: $previousPayslip3Link,
+        ndaDocumentLink: $ndaDocumentLink,
+        ndaSignatureLink: $ndaSignatureLink,
+        ndaCompanyType: $ndaCompanyType,
+        ndaSecondParty: $ndaSecondParty,
+        ndaAddress: $ndaAddress,
+        ndaSignedBy: $ndaSignedBy,
+        ndaPosition: $ndaPosition,
+        ndaDate: $ndaDate,
+        ndaEffectiveDate: $ndaEffectiveDate,
         createdAt: $createdAt,
         updatedAt: $updatedAt,
         profileStatus: 'PENDING',
@@ -1960,6 +2099,15 @@ router.put("/resubmit/:userId", (req, res, next) => {
         previousPayslip1Link: previousPayslip1Link || null,
         previousPayslip2Link: previousPayslip2Link || null,
         previousPayslip3Link: previousPayslip3Link || null,
+        ndaDocumentLink: ndaDocumentLink || null,
+        ndaSignatureLink: ndaSignatureLink || null,
+        ndaCompanyType: ndaCompanyType || pProps.ndaCompanyType || "",
+        ndaSecondParty: ndaSecondParty || pProps.ndaSecondParty || "",
+        ndaAddress: ndaAddress || pProps.ndaAddress || "",
+        ndaSignedBy: ndaSignedBy || pProps.ndaSignedBy || "",
+        ndaPosition: ndaPosition || pProps.ndaPosition || "",
+        ndaDate: ndaDate || pProps.ndaDate || "",
+        ndaEffectiveDate: ndaEffectiveDate || pProps.ndaEffectiveDate || "",
         createdAt: currentTime,
         updatedAt: currentTime,
         submittedAt: currentTime
@@ -2054,6 +2202,8 @@ router.put("/admin-update-document/:userId", (req, res, next) => {
     previousPayslip2: { uploadFn: 'uploadPreviousPayslip2', dbField: 'previousPayslip2Link' },
     previousPayslip3: { uploadFn: 'uploadPreviousPayslip3', dbField: 'previousPayslip3Link' },
     higherSchoolCertificate: { uploadFn: 'uploadHigherSchoolCertificate', dbField: 'higherSchoolCertificateLink' },
+    ndaDocument: { uploadFn: 'uploadNdaDocument', dbField: 'ndaDocumentLink' },
+    ndaSignature: { uploadFn: 'uploadNdaSignature', dbField: 'ndaSignatureLink' },
   };
 
   const docConfig = DOC_MAP[documentType];
@@ -2658,6 +2808,97 @@ router.post("/employee-transfer/:employeeNumber", relievingLetterUpload.single('
   } catch (err) {
     console.error("❌ Error in employee transfer submission:", err);
     res.status(500).json({ success: false, message: "Server error: " + err.message });
+  } finally {
+    await session.close();
+  }
+});
+
+// GET /api/personal-details/nda-template/:country - Fetch live NDA template content
+router.get("/nda-template/:country", async (req, res) => {
+  const driver = getDriver();
+  if (!driver) {
+    return res.status(500).json({ success: false, message: "Database connection not available" });
+  }
+  const session = driver.session();
+  const key = (req.params.country || "INDIA").toUpperCase();
+
+  try {
+    const result = await session.run(
+      `MATCH (t:NdaTemplateConfig { key: $key }) RETURN t.content AS content`,
+      { key }
+    );
+    let template = null;
+    if (result.records.length > 0) {
+      const contentStr = result.records[0].get("content");
+      if (contentStr) {
+        try {
+          template = JSON.parse(contentStr);
+        } catch (e) {
+          template = null;
+        }
+      }
+    }
+    res.json({ success: true, template });
+  } catch (err) {
+    console.error("Error fetching NDA template:", err);
+    res.status(500).json({ success: false, message: "Failed to fetch NDA template" });
+  } finally {
+    await session.close();
+  }
+});
+
+// PUT /api/personal-details/nda-template/:country - Admin updates NDA document content
+router.put("/nda-template/:country", requireAdmin, async (req, res) => {
+  const driver = getDriver();
+  if (!driver) {
+    return res.status(500).json({ success: false, message: "Database connection not available" });
+  }
+  const session = driver.session();
+  const key = (req.params.country || "INDIA").toUpperCase();
+  const { template } = req.body || {};
+
+  if (!template || typeof template !== "object") {
+    return res.status(400).json({ success: false, message: "Valid template object is required" });
+  }
+
+  try {
+    const updatedAt = new Date().toISOString();
+    const updatedBy = req.user?.username || "Admin";
+    await session.run(
+      `MERGE (t:NdaTemplateConfig { key: $key })
+       SET t.content = $content,
+           t.updatedAt = $updatedAt,
+           t.updatedBy = $updatedBy
+       RETURN t.key AS key`,
+      { key, content: JSON.stringify(template), updatedAt, updatedBy }
+    );
+    res.json({ success: true, message: "NDA template updated successfully", template });
+  } catch (err) {
+    console.error("Error updating NDA template:", err);
+    res.status(500).json({ success: false, message: "Failed to save NDA template" });
+  } finally {
+    await session.close();
+  }
+});
+
+// DELETE /api/personal-details/nda-template/:country - Admin resets NDA template to default
+router.delete("/nda-template/:country", requireAdmin, async (req, res) => {
+  const driver = getDriver();
+  if (!driver) {
+    return res.status(500).json({ success: false, message: "Database connection not available" });
+  }
+  const session = driver.session();
+  const key = (req.params.country || "INDIA").toUpperCase();
+
+  try {
+    await session.run(
+      `MATCH (t:NdaTemplateConfig { key: $key }) DELETE t`,
+      { key }
+    );
+    res.json({ success: true, message: "NDA template reset to default" });
+  } catch (err) {
+    console.error("Error resetting NDA template:", err);
+    res.status(500).json({ success: false, message: "Failed to reset NDA template" });
   } finally {
     await session.close();
   }
