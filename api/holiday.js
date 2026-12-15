@@ -172,7 +172,7 @@ router.delete("/companies/:name", async (req, res) => {
   const session = driver.session();
   try {
     const { name } = req.params;
-    
+
     // First, delete any holidays that are ONLY associated with this group
     await session.run(`
       MATCH (g:Group {name: $name})-[:HAS_HOLIDAY]->(h:Holiday)
@@ -378,14 +378,14 @@ router.post("/add", async (req, res) => {
   const session = driver.session();
   try {
     const holidayId = `hol_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    
+
     // Base query to create holiday
     let query = `
       MERGE (g:Group {name: $groupName})
       CREATE (h:Holiday { id: $id, name: $name, date: $date, day: $day, type: $type, notes: $notes })
       CREATE (g)-[:HAS_HOLIDAY]->(h)
     `;
-    
+
     // If groupWith is provided, link the companies
     if (groupWith && groupWith.trim() !== "") {
       query += `
@@ -394,20 +394,92 @@ router.post("/add", async (req, res) => {
         MERGE (g)-[:SHARES_HOLIDAY_CALENDAR]->(g2)
       `;
     }
-    
-    await session.run(query, { 
-      groupName, 
+
+    await session.run(query, {
+      groupName,
       groupWith: groupWith || "",
-      id: holidayId, 
-      name, 
-      date, 
-      day, 
-      type, 
-      notes: notes || "" 
+      id: holidayId,
+      name,
+      date,
+      day,
+      type,
+      notes: notes || ""
     });
     res.json({ success: true, message: "Holiday added successfully", data: { id: holidayId, name } });
   } catch (err) {
     console.error("❌ Error adding holiday:", err.message);
+    res.status(500).json({ success: false, message: err.message });
+  } finally {
+    await session.close();
+  }
+});
+
+// Bulk add holidays for a company/year from Excel/CSV upload
+router.post("/bulk-add", async (req, res) => {
+  const { groupName, holidays } = req.body || {};
+  if (!groupName || !Array.isArray(holidays) || holidays.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "groupName and a non-empty holidays array are required"
+    });
+  }
+
+  const driver = getDriver();
+  const session = driver.session();
+  try {
+    // Check existing holiday dates across this company and any companies sharing its calendar
+    const existingRes = await session.run(
+      `MATCH (g:Group)
+       WHERE toLower(g.name) = toLower($groupName)
+       OPTIONAL MATCH (g)-[:SHARES_HOLIDAY_CALENDAR*0..5]-(shared:Group)
+       WITH collect(DISTINCT shared) + collect(DISTINCT g) AS allGroups
+       UNWIND allGroups AS grp
+       OPTIONAL MATCH (grp)-[:HAS_HOLIDAY]->(h:Holiday)
+       RETURN collect(DISTINCT h.date) AS existingDates`,
+      { groupName }
+    );
+
+    const existingDates = new Set(
+      (existingRes.records[0]?.get("existingDates") || []).filter(Boolean)
+    );
+
+    let addedCount = 0;
+    let skippedCount = 0;
+
+    for (const item of holidays) {
+      const name = String(item?.name || "").trim();
+      const date = String(item?.date || "").trim();
+      if (!name || !/^\d{4}-\d{2}-\d{2}$/.test(date) || existingDates.has(date)) {
+        skippedCount++;
+        continue;
+      }
+
+      const day =
+        String(item?.day || "").trim() ||
+        new Date(`${date}T00:00:00`).toLocaleString("en-US", { weekday: "long" });
+      const type = String(item?.type || "Public").trim() || "Public";
+      const notes = String(item?.notes || "").trim();
+      const holidayId = `hol_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+      await session.run(
+        `MERGE (g:Group {name: $groupName})
+         CREATE (h:Holiday { id: $id, name: $name, date: $date, day: $day, type: $type, notes: $notes })
+         CREATE (g)-[:HAS_HOLIDAY]->(h)`,
+        { groupName, id: holidayId, name, date, day, type, notes }
+      );
+
+      existingDates.add(date);
+      addedCount++;
+    }
+
+    res.json({
+      success: true,
+      addedCount,
+      skippedCount,
+      message: `${addedCount} holiday(s) uploaded${skippedCount > 0 ? `, ${skippedCount} skipped (duplicate/invalid)` : ""}`
+    });
+  } catch (err) {
+    console.error("❌ Error bulk adding holidays:", err.message);
     res.status(500).json({ success: false, message: err.message });
   } finally {
     await session.close();
@@ -515,7 +587,7 @@ router.post("/companies/share-holiday-calendar", async (req, res) => {
   const session = driver.session();
   try {
     const allToClear = [...new Set([...(previousCompanies || []), ...(newCompanies || [])])];
-    
+
     // Clear relationships for all involved nodes (case-insensitively)
     if (allToClear.length > 0) {
       await session.run(`
@@ -526,7 +598,7 @@ router.post("/companies/share-holiday-calendar", async (req, res) => {
         DELETE r
       `, { companies: allToClear });
     }
-    
+
     // Create bidirectional relationships for newCompanies (including case variants)
     if (newCompanies && newCompanies.length > 1) {
       for (let i = 0; i < newCompanies.length - 1; i++) {
@@ -542,7 +614,7 @@ router.post("/companies/share-holiday-calendar", async (req, res) => {
             MERGE (allG1)-[:SHARES_HOLIDAY_CALENDAR]->(allG2)
             MERGE (allG2)-[:SHARES_HOLIDAY_CALENDAR]->(allG1)
           )
-        `, { c1: newCompanies[i], c2: newCompanies[i+1] });
+        `, { c1: newCompanies[i], c2: newCompanies[i + 1] });
       }
 
       // Also automatically link any duplicate nodes with identical case-insensitive names
@@ -553,7 +625,7 @@ router.post("/companies/share-holiday-calendar", async (req, res) => {
         MERGE (gB)-[:SHARES_HOLIDAY_CALENDAR]->(gA)
       `);
     }
-    
+
     res.json({ success: true, message: "Calendar sharing updated" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
