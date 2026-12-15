@@ -4,6 +4,59 @@ const multer = require('multer');
 const getDriver = require("../lib/neo4j");
 const crypto = require("crypto");
 const { sendLeaveApplicationEmail, sendLeaveStatusEmail } = require("../services/emailService");
+const { requireAdmin } = require("../middleware/auth");
+
+const DEFAULT_YEAR_POLICIES = {
+  INDIA: { allocatedAnnual: 8, allocatedSick: 3, allocatedWfhMonthly: null },
+  USA: { allocatedAnnual: 11, allocatedSick: 0, allocatedWfhMonthly: null },
+  CHINA: { allocatedAnnual: 11, allocatedSick: 0, allocatedWfhMonthly: null }
+};
+
+async function getYearPoliciesMap(session, year) {
+  const targetYear = parseInt(year) || new Date().getFullYear();
+  const policies = {
+    INDIA: { ...DEFAULT_YEAR_POLICIES.INDIA },
+    USA: { ...DEFAULT_YEAR_POLICIES.USA },
+    CHINA: { ...DEFAULT_YEAR_POLICIES.CHINA }
+  };
+  try {
+    const res = await session.run(
+      `MATCH (p:LeaveYearPolicy { year: $year }) RETURN p.nationality as nationality, p.allocatedAnnual as allocatedAnnual, p.allocatedSick as allocatedSick, p.allocatedWfhMonthly as allocatedWfhMonthly`,
+      { year: targetYear }
+    );
+    res.records.forEach((rec) => {
+      const nat = String(rec.get("nationality") || "").trim().toUpperCase();
+      if (!nat) return;
+      const ann = rec.get("allocatedAnnual");
+      const sick = rec.get("allocatedSick");
+      const wfh = rec.get("allocatedWfhMonthly");
+      policies[nat] = {
+        allocatedAnnual: ann !== null && ann !== undefined ? parseFloat(ann) : (DEFAULT_YEAR_POLICIES[nat]?.allocatedAnnual ?? 11),
+        allocatedSick: sick !== null && sick !== undefined ? parseFloat(sick) : (DEFAULT_YEAR_POLICIES[nat]?.allocatedSick ?? 0),
+        allocatedWfhMonthly: wfh !== null && wfh !== undefined ? parseFloat(wfh) : null
+      };
+    });
+  } catch (err) {
+    console.warn("Could not load LeaveYearPolicy:", err.message);
+  }
+  return policies;
+}
+
+function resolvePriorLeavesWithPolicy(priorLeaves, nationality, yearPolicies) {
+  const normNat = String(nationality || "INDIA").trim().toUpperCase() || "INDIA";
+  const policy = yearPolicies[normNat] || DEFAULT_YEAR_POLICIES[normNat] || DEFAULT_YEAR_POLICIES.INDIA;
+  const resolved = { ...priorLeaves };
+  if (resolved.allocatedAnnual === undefined || resolved.allocatedAnnual === null || resolved.allocatedAnnual === "") {
+    resolved.allocatedAnnual = policy.allocatedAnnual;
+  }
+  if (resolved.allocatedSick === undefined || resolved.allocatedSick === null || resolved.allocatedSick === "") {
+    resolved.allocatedSick = policy.allocatedSick;
+  }
+  if ((resolved.allocatedWfhMonthly === undefined || resolved.allocatedWfhMonthly === null || resolved.allocatedWfhMonthly === "") && policy.allocatedWfhMonthly !== null && policy.allocatedWfhMonthly !== undefined) {
+    resolved.allocatedWfhMonthly = policy.allocatedWfhMonthly;
+  }
+  return resolved;
+}
 
 const isValidEmail = (email) => typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 
@@ -271,7 +324,9 @@ router.get("/user/:userId", async (req, res) => {
       };
     }
 
-    const balances = calculateBalances(leaves, nationality, priorLeaves, targetYear, targetMonth);
+    const yearPolicies = await getYearPoliciesMap(session, targetYear);
+    const resolvedPriorLeaves = resolvePriorLeavesWithPolicy(priorLeaves, nationality, yearPolicies);
+    const balances = calculateBalances(leaves, nationality, resolvedPriorLeaves, targetYear, targetMonth);
 
     res.json({
       success: true,
@@ -300,10 +355,6 @@ router.post("/apply", upload.single('attachment'), async (req, res) => {
 
     if (!userId || !startDate || !endDate || !reason || !leaveType) {
       return res.status(400).json({ success: false, message: "Missing required fields" });
-    }
-
-    if (leaveType === 'Work From Home' || leaveType === 'WFH') {
-      return res.status(400).json({ success: false, message: "Work From Home option is not available." });
     }
 
     if (!customReason || customReason.trim() === '') {
@@ -371,29 +422,69 @@ router.post("/apply", upload.single('attachment'), async (req, res) => {
     }
 
     const existingLeaves = existingResult.records.map(record => record.get('l').properties);
-    const balances = calculateBalances(existingLeaves, nationality, priorLeaves, targetYear, targetMonth);
+    const yearPolicies = await getYearPoliciesMap(session, targetYear);
+    const resolvedPriorLeaves = resolvePriorLeavesWithPolicy(priorLeaves, nationality, yearPolicies);
+    const balances = calculateBalances(existingLeaves, nationality, resolvedPriorLeaves, targetYear, targetMonth);
 
     const normalizedCompany = (company || '').toLowerCase().replace(/\s+/g, '');
     const wfhEligibleCompanies = ['bangaloreuandwe', 'bangaloreuandwelabs', 'gurugramuandwe'];
     const isWfhCompany = wfhEligibleCompanies.includes(normalizedCompany) || normalizedCompany.includes('uandwe');
-    
-    // WFH 1-per-week validation
-    if ((leaveType === 'Work From Home' || leaveType === 'WFH') && isWfhCompany) {
-      const isSameWeek = (d1, d2) => {
-        const date1 = new Date(d1); const date2 = new Date(d2);
-        const day1 = date1.getDay() === 0 ? 7 : date1.getDay();
-        date1.setDate(date1.getDate() - day1 + 1); date1.setHours(0,0,0,0);
-        const day2 = date2.getDay() === 0 ? 7 : date2.getDay();
-        date2.setDate(date2.getDate() - day2 + 1); date2.setHours(0,0,0,0);
-        return date1.getTime() === date2.getTime();
+
+    // WFH eligibility & 1-per-week validation (allows Fri -> Mon across weekend if <= 1 working day per Mon-Sun week)
+    if (leaveType === 'Work From Home' || leaveType === 'WFH') {
+      if (!isWfhCompany) {
+        return res.status(400).json({ success: false, message: "Work From Home is only available for UANDWE employees." });
+      }
+      const parseLocal = (dStr) => {
+        const s = String(dStr || '').slice(0, 10);
+        return /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00`) : new Date(dStr);
       };
-      const wfhThisWeek = existingLeaves.find(l => 
-        (l.leaveType === 'Work From Home' || l.leaveType === 'WFH') && 
-        l.status !== 'Rejected' && 
-        isSameWeek(startDate, l.startDate)
-      );
-      if (wfhThisWeek) {
-        return res.status(400).json({ success: false, message: "You have already used your Work From Home request for this week." });
+      const getWeekKey = (dateObj) => {
+        const d = new Date(dateObj);
+        const day = d.getDay() === 0 ? 7 : d.getDay();
+        d.setDate(d.getDate() - day + 1);
+        d.setHours(0, 0, 0, 0);
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const dt = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${dt}`;
+      };
+      const formatDateKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+      const reqStart = parseLocal(startDate);
+      const reqEnd = parseLocal(endDate);
+      const requestedByWeek = {};
+      let curReq = new Date(reqStart);
+      while (curReq <= reqEnd) {
+        const dow = curReq.getDay();
+        const ds = formatDateKey(curReq);
+        if (dow !== 0 && dow !== 6 && !companyHolidays.includes(ds)) {
+          const wk = getWeekKey(curReq);
+          requestedByWeek[wk] = (requestedByWeek[wk] || 0) + 1;
+        }
+        curReq.setDate(curReq.getDate() + 1);
+      }
+
+      const existingWeeks = new Set();
+      existingLeaves.forEach(l => {
+        if ((l.leaveType === 'Work From Home' || l.leaveType === 'WFH') && l.status !== 'Rejected') {
+          const ls = parseLocal(l.startDate);
+          const le = parseLocal(l.adjustedEndDate || l.endDate || l.startDate);
+          let c = new Date(ls);
+          while (c <= le) {
+            existingWeeks.add(getWeekKey(c));
+            c.setDate(c.getDate() + 1);
+          }
+        }
+      });
+
+      for (const [wk, count] of Object.entries(requestedByWeek)) {
+        if (count > 1) {
+          return res.status(400).json({ success: false, message: "Work From Home is limited to 1 day per week." });
+        }
+        if (existingWeeks.has(wk)) {
+          return res.status(400).json({ success: false, message: "You have already used your Work From Home request for this week." });
+        }
       }
     }
 
@@ -907,21 +998,24 @@ router.post("/admin/user/:userId/allocate-balance", async (req, res) => {
   }
 });
 
-// Admin Route to fetch all leave balances
+// Admin Route to fetch all leave balances (year-aware)
 router.get("/balances", async (req, res) => {
   const driver = getDriver();
   const session = driver.session();
+  const targetYear = parseInt(req.query.year) || new Date().getFullYear();
 
   try {
     const leavesResult = await session.run(`MATCH (l:LeaveRequest) RETURN l`);
     const allLeaves = leavesResult.records.map(r => r.get('l').properties);
+
+    const yearPolicies = await getYearPoliciesMap(session, targetYear);
 
     const usersResult = await session.run(`
       MATCH (u:User)
       OPTIONAL MATCH (u)-[:HAS_LEAVE_BALANCE]->(lb:LeaveBalance)
       OPTIONAL MATCH (p:PersonalDetails {userId: u.username})
       RETURN u.username as userId, p.nationality as nationality, lb.priorAnnualUsed as priorAnnualUsed, lb.priorSickUsed as priorSickUsed, lb.priorWfhUsed as priorWfhUsed, lb[$allocatedAnnualKey] as allocatedAnnual, lb[$allocatedSickKey] as allocatedSick, lb.allocatedWfhMonthly as allocatedWfhMonthly
-    `, { allocatedAnnualKey: `allocatedAnnual_${new Date().getFullYear()}`, allocatedSickKey: `allocatedSick_${new Date().getFullYear()}` });
+    `, { allocatedAnnualKey: `allocatedAnnual_${targetYear}`, allocatedSickKey: `allocatedSick_${targetYear}` });
 
     const userLeavesMap = {};
     allLeaves.forEach(l => {
@@ -940,8 +1034,9 @@ router.get("/balances", async (req, res) => {
         allocatedSick: record.get('allocatedSick') !== null ? record.get('allocatedSick') : undefined,
         allocatedWfhMonthly: record.get('allocatedWfhMonthly') !== null ? record.get('allocatedWfhMonthly') : undefined
       };
+      const resolvedPrior = resolvePriorLeavesWithPolicy(priorLeaves, nationality, yearPolicies);
       const userLeaves = userLeavesMap[userId] || [];
-      const calc = calculateBalances(userLeaves, nationality, priorLeaves);
+      const calc = calculateBalances(userLeaves, nationality, resolvedPrior, targetYear);
       return {
         userId,
         priorAnnualUsed: priorLeaves.priorAnnualUsed,
@@ -951,10 +1046,89 @@ router.get("/balances", async (req, res) => {
       };
     });
 
-    res.json({ success: true, data: balances });
+    res.json({ success: true, year: targetYear, data: balances });
   } catch (error) {
     console.error("Error fetching leave balances:", error);
     res.status(500).json({ success: false, message: "Failed to fetch balances" });
+  } finally {
+    await session.close();
+  }
+});
+
+// Get Nationality-based Yearly Leave Policies
+router.get("/year-policies", async (req, res) => {
+  const driver = getDriver();
+  const session = driver.session();
+  const targetYear = parseInt(req.query.year) || new Date().getFullYear();
+
+  try {
+    const policies = await getYearPoliciesMap(session, targetYear);
+    res.json({ success: true, year: targetYear, policies });
+  } catch (error) {
+    console.error("Error fetching year policies:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch year policies" });
+  } finally {
+    await session.close();
+  }
+});
+
+// Admin Route: Update Nationality-based Yearly Leave Policy (applies to all existing & future employees for that year)
+router.put("/year-policies", requireAdmin, async (req, res) => {
+  const driver = getDriver();
+  const session = driver.session();
+  const { year, nationality, allocatedAnnual, allocatedSick, allocatedWfhMonthly } = req.body || {};
+
+  const targetYear = parseInt(year);
+  const normNat = String(nationality || "").trim().toUpperCase();
+  if (!targetYear || !normNat) {
+    return res.status(400).json({ success: false, message: "Valid year and nationality are required" });
+  }
+
+  const parsedAnnual = allocatedAnnual !== "" && allocatedAnnual !== null && allocatedAnnual !== undefined ? parseFloat(allocatedAnnual) : null;
+  const parsedSick = allocatedSick !== "" && allocatedSick !== null && allocatedSick !== undefined ? parseFloat(allocatedSick) : 0;
+  const parsedWfh = allocatedWfhMonthly !== "" && allocatedWfhMonthly !== null && allocatedWfhMonthly !== undefined ? parseFloat(allocatedWfhMonthly) : null;
+
+  if (parsedAnnual === null || isNaN(parsedAnnual) || parsedAnnual < 0) {
+    return res.status(400).json({ success: false, message: "Annual Leave must be a valid non-negative number" });
+  }
+  if (isNaN(parsedSick) || parsedSick < 0) {
+    return res.status(400).json({ success: false, message: "Sick Leave must be a valid non-negative number" });
+  }
+
+  try {
+    const targetNationalities = normNat === "ALL" ? ["INDIA", "USA", "CHINA"] : [normNat];
+    for (const nat of targetNationalities) {
+      await session.run(
+        `MERGE (p:LeaveYearPolicy { year: $year, nationality: $nationality })
+         SET p.allocatedAnnual = $allocatedAnnual,
+             p.allocatedSick = $allocatedSick,
+             p.allocatedWfhMonthly = $allocatedWfhMonthly,
+             p.updatedBy = $updatedBy,
+             p.updatedAt = datetime()
+         RETURN p`,
+        {
+          year: targetYear,
+          nationality: nat,
+          allocatedAnnual: parsedAnnual,
+          allocatedSick: parsedSick,
+          allocatedWfhMonthly: parsedWfh !== null && !isNaN(parsedWfh) ? parsedWfh : null,
+          updatedBy: req.user?.username || "Admin"
+        }
+      );
+    }
+
+    const policies = await getYearPoliciesMap(session, targetYear);
+    res.json({
+      success: true,
+      message: normNat === "ALL"
+        ? `Leave policy for all nationalities (${targetYear}) updated for all employees.`
+        : `${normNat} leave policy for ${targetYear} updated for all employees.`,
+      year: targetYear,
+      policies
+    });
+  } catch (error) {
+    console.error("Error saving year policy:", error);
+    res.status(500).json({ success: false, message: "Failed to save year policy" });
   } finally {
     await session.close();
   }
