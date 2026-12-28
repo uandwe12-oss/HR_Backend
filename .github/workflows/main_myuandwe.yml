@@ -39,3 +39,4 @@ jobs:
           app-name: 'myuandwe'
           slot-name: 'Production'
           package: '.'
+
